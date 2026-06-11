@@ -32,6 +32,10 @@ kubectl --context "$KCTX_P" -n clients create configmap python-client-src \
   --dry-run=client -o yaml | kubectl --context "$KCTX_P" apply -f - >/dev/null
 
 # fresh RPCN producer (seq restarts at 0) + a python dual-read consumer.
+# RPCN pipeline config is the canonical source at clients/rpcn/producer.yaml.
+kubectl --context "$KCTX_P" -n clients create configmap rpcn-producer-pipeline \
+  --from-file=producer.yaml=clients/rpcn/producer.yaml \
+  --dry-run=client -o yaml | kubectl --context "$KCTX_P" apply -f - >/dev/null
 kubectl --context "$KCTX_P" -n clients delete deploy/rpcn-producer --ignore-not-found >/dev/null 2>&1
 kubectl --context "$KCTX_P" apply -f k8s/clients/rpcn-producer.yaml >/dev/null
 cat <<YAML | kubectl --context "$KCTX_P" apply -f - >/dev/null

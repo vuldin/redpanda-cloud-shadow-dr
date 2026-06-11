@@ -1,0 +1,85 @@
+# RPCN (Redpanda Connect) DUAL-READ CONSUMER -- the recommended DR consumer.
+#
+# Reads the SAME topic from BOTH clusters at once (one kafka_franz input per
+# cluster) and de-duplicates by the application key (the record `seq`). This
+# satisfies the "no restart / no reconfig during a failure" gate that a single
+# multi-seed consumer fails: a long-lived single consumer stalls on
+# UNKNOWN_TOPIC_ID after a promote because the shadow assigns a new topic id.
+#
+# Two things are load-bearing:
+#   - DISTINCT consumer group per cluster (`-primary` / `-secondary`). The shadow
+#     link replicates ALL consumer-group offsets (group_filters "*"), so a SHARED
+#     group lets the primary reader's committed offset be replicated onto the
+#     secondary and clobber the secondary reader's position -> after a promote the
+#     secondary resumes from the advanced offset and SKIPS records (measured:
+#     850-record silent loss). Distinct groups fix it.
+#   - Dedup by the app key (`seq`), NOT (partition, offset). A producer that
+#     rewinds and re-produces on failover lands the same record at a NEW offset on
+#     the other cluster, so offset-dedup would deliver a duplicate; seq-dedup
+#     catches it.
+#
+# On failover the primary input goes quiet and the secondary input keeps
+# delivering (the promoted shadow keeps serving fetches). The consumer never
+# restarts and never reconfigures. The shadow must therefore NOT be fenced from
+# consumers -- they read both clusters at all times.
+#
+# Run locally:  rpk connect run consumer-dualread.yaml
+# Env: PRIMARY_SEED, SHADOW_SEED, TOPIC, SASL_USER, SASL_PASSWORD,
+#      RPCN_GROUP (default rpcn-dualread), CONNECT_TIMEOUT (2s), METADATA_MAX_AGE (5s).
+input:
+  broker:
+    inputs:
+      - kafka_franz:
+          seed_brokers: [ "${PRIMARY_SEED}" ]
+          topics: [ "${TOPIC:dr-test}" ]
+          consumer_group: ${RPCN_GROUP:rpcn-dualread}-primary
+          start_from_oldest: true
+          metadata_max_age: ${METADATA_MAX_AGE:5s}
+          tcp: { connect_timeout: "${CONNECT_TIMEOUT:2s}" }
+          tls: { enabled: true }
+          sasl:
+            - mechanism: SCRAM-SHA-256
+              username: ${SASL_USER}
+              password: ${SASL_PASSWORD}
+        processors:
+          - mapping: 'meta cluster = "primary"'
+      - kafka_franz:
+          seed_brokers: [ "${SHADOW_SEED}" ]
+          topics: [ "${TOPIC:dr-test}" ]
+          consumer_group: ${RPCN_GROUP:rpcn-dualread}-secondary
+          start_from_oldest: true
+          metadata_max_age: ${METADATA_MAX_AGE:5s}
+          tcp: { connect_timeout: "${CONNECT_TIMEOUT:2s}" }
+          tls: { enabled: true }
+          sasl:
+            - mechanism: SCRAM-SHA-256
+              username: ${SASL_USER}
+              password: ${SASL_PASSWORD}
+        processors:
+          - mapping: 'meta cluster = "secondary"'
+pipeline:
+  processors:
+    - dedupe:
+        cache: dedup_cache
+        key: '${! @kafka_partition }-${! json("seq") }'
+        drop_on_err: false
+    - mapping: |
+        let now_ns = timestamp_unix_nano()
+        let produced = this.produce_ts_ns.or(0)
+        root = {
+          "kind": "consume",
+          "client": "rpcn",
+          "role": "dualread",
+          "served_by": meta("cluster"),
+          "partition": @kafka_partition,
+          "seq": this.seq,
+          "offset": @kafka_offset,
+          "ts_ns": $now_ns,
+          "e2e_ms": if $produced > 0 { ($now_ns - $produced) / 1000000 } else { null }
+        }
+output:
+  stdout: {}
+cache_resources:
+  - label: dedup_cache
+    memory:
+      default_ttl: ${DEDUP_TTL:10m}

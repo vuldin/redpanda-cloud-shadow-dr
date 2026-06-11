@@ -29,7 +29,10 @@ kubectl --context "$KCTX_P" -n clients create configmap shadow-dr-client-env \
   --from-literal=BOOTSTRAP_SERVERS="$P_SEED" --from-literal=TOPIC="$TOPIC" \
   --from-literal=CONNECT_TIMEOUT=2s --from-literal=METADATA_MAX_AGE=5s \
   --dry-run=client -o yaml | kubectl --context "$KCTX_P" apply -f - >/dev/null
-# RPCN dual-read (its ConfigMap + Deployment) from the manifest.
+# RPCN dual-read: pipeline config is the canonical source at clients/rpcn/consumer-dualread.yaml.
+kubectl --context "$KCTX_P" -n clients create configmap rpcn-dualread-pipelines \
+  --from-file=consumer-dualread.yaml=clients/rpcn/consumer-dualread.yaml \
+  --dry-run=client -o yaml | kubectl --context "$KCTX_P" apply -f - >/dev/null
 kubectl --context "$KCTX_P" apply -f k8s/clients/rpcn-dualread.yaml >/dev/null
 
 kjs() { # name role extra_env

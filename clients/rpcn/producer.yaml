@@ -1,0 +1,70 @@
+# RPCN (Redpanda Connect) SWITCH PRODUCER -- the recommended DR producer.
+#
+# generate(seq) -> broker fan_out:
+#   (1) fallback[ retry(primary) -> kafka_franz PRIMARY , retry -> kafka_franz SHADOW ]
+#       = make an explicit number of attempts against the primary (fail fast),
+#         then fall over to the shadow. The shadow tier is wrapped in retry so a
+#         brief read-only window (just before the promote completes, or while the
+#         secondary re-becomes a shadow during failback) is ridden out instead of
+#         erroring (POLICY_VIOLATION). The primary is preferred again automatically
+#         when it returns. The shadow tier logs "FELL_TO_SHADOW seq=N" so the
+#         failover point (= producer RTO) is visible in the logs.
+#   (2) stdout = the intended-produced ledger (every seq + produce_ts) for scoring.
+#
+# Loss is reconciled externally: intended (stdout) minus delivered (a dual-read
+# consumer reading both clusters; see consumer-dualread.yaml).
+#
+# Run locally:  rpk connect run producer.yaml
+# Env: PRIMARY_SEED, SHADOW_SEED, TOPIC, SASL_USER, SASL_PASSWORD.
+input:
+  generate:
+    interval: 20ms
+    mapping: |
+      root.client = "rpcn"
+      root.seq = counter() - 1
+      root.produce_ts_ns = timestamp_unix_nano()
+output:
+  broker:
+    pattern: fan_out
+    outputs:
+      - fallback:
+          # PRIMARY tier: fail FAST (short timeout, few retries) + parallel
+          # (max_in_flight) so a dead primary does not stall the pipeline.
+          - retry:
+              max_retries: 2
+              backoff: { initial_interval: 100ms, max_interval: 400ms }
+              output:
+                kafka_franz:
+                  seed_brokers: [ "${PRIMARY_SEED}" ]
+                  topic: ${TOPIC:dr-test}
+                  key: rpcn
+                  timeout: 1s
+                  max_in_flight: 100
+                  tls: { enabled: true }
+                  sasl:
+                    - mechanism: SCRAM-SHA-256
+                      username: ${SASL_USER}
+                      password: ${SASL_PASSWORD}
+          # SHADOW tier: wrapped in retry so the brief read-only window (before the
+          # promote completes, or while the secondary re-becomes a shadow during
+          # failback) is ridden out instead of erroring (POLICY_VIOLATION).
+          - retry:
+              max_retries: 20
+              backoff: { initial_interval: 500ms, max_interval: 3s }
+              output:
+                kafka_franz:
+                  seed_brokers: [ "${SHADOW_SEED}" ]
+                  topic: ${TOPIC:dr-test}
+                  key: rpcn
+                  timeout: 5s
+                  max_in_flight: 100
+                  tls: { enabled: true }
+                  sasl:
+                    - mechanism: SCRAM-SHA-256
+                      username: ${SASL_USER}
+                      password: ${SASL_PASSWORD}
+            processors:
+              - log:
+                  level: ERROR
+                  message: 'FELL_TO_SHADOW seq=${! json("seq") }'
+      - stdout: {}
