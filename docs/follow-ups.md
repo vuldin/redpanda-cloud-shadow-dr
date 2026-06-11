@@ -50,6 +50,28 @@ This document includes open follow-up work for this harness, with the reason and
 - **Why:** a client needs one credential valid on both clusters, because the shadow link replicates ACLs but not SCRAM passwords. Every failover so far used identical SCRAM pre-provisioned on both clusters. mTLS (one client cert trusted by both clusters; supported on BYOC for AWS and GCP) is the cleaner portable credential. This approach requires no out-of-band password sync, but it has never been exercised through a failover.
 - **Impact if not done:** the mTLS path is documented but unproven end to end; a customer choosing mTLS would be relying on an unvalidated path.
 
+## Workload patterns not yet covered
+
+Every scenario so far assumes a non-transactional, append-only (delete-policy) topic with at-least-once delivery and application-level dedup. These three workload classes break one or more of those assumptions and have not been investigated under this DR approach. Each is a future investigation plus a dedicated scenario; none is validated today.
+
+### Transactional producers / exactly-once (EOS)
+
+- **What:** add a scenario that drives a transactional producer (`init` / `beginTransaction` / `send` / `commitTransaction`) and a `read_committed` consumer through a controlled failover and failback, and measure whether exactly-once survives the promote: do committed transactions remain committed on the shadow, are in-flight / aborted transactions handled cleanly, and do the producer's `transactional.id` + producer epoch and the consumer's `read_committed` view stay consistent on the promoted cluster.
+- **Why:** the current pattern is deliberately at-least-once + application dedup-by-`seq` (the `producer_switch` role rewinds and re-produces; the dual-read consumer collapses the duplicates) -- which is the opposite of EOS. Asynchronous cross-region Shadowing is not expected to preserve exactly-once across a promote: the transaction-coordinator state (`__transaction_state`), producer ids/epochs, and commit/abort control records do not cleanly transfer to the shadow. Whether a transactional workload can fail over at all under this approach is unknown and untested.
+- **Impact if not done:** any application relying on Kafka transactions / EOS would be applying a pattern that is validated only for at-least-once delivery, with no measurement of what happens to its transactional guarantees during a region failover. The likely outcome is an explicit out-of-scope boundary (EOS not preserved by async failover) rather than a pass -- but that needs to be measured and stated, not assumed.
+
+### Compacted topics (`cleanup.policy=compact`)
+
+- **What:** add a scenario on a compacted topic (keyed records with overwrites and tombstones): confirm the shadow link replicates the compacted state correctly (latest-value-per-key + tombstone semantics), and replace the "contiguous `seq` = no loss" check with a per-key latest-value comparison across both clusters through a promote.
+- **Why:** every current scenario assumes an append-only topic where `seq` maps cleanly to offset and contiguity proves no loss. Compaction breaks both: offsets become non-contiguous as superseded records are removed, tombstones delete keys, and the correctness goal becomes "the latest value per key survives," not "every record survives." The dual-read dedup-by-`seq` and the gaps-based loss measurement do not directly apply, and Shadowing's replication of a compacting topic across a promote is unverified.
+- **Impact if not done:** changelog / state-store / CDC-materialized workloads on compacted topics are not covered, and the harness's loss numbers would be meaningless for them without a different measurement model.
+
+### Flink (and other stateful / checkpoint-based stream processors)
+
+- **What:** add a scenario that runs a Flink job (Kafka source + sink, checkpointing enabled; and separately an exactly-once two-phase-commit sink) through a controlled failover, and measure whether it resumes from its last checkpoint on the promoted cluster with no restart / no loss / no duplication, and how Flink's checkpointed source offsets interact with the shadow link's consumer-group offset sync.
+- **Why:** a stateful processor manages offsets and state differently from a plain client. A Flink `KafkaSource` tracks offsets in its own checkpoints (not necessarily committed to the consumer group), and an EOS Flink sink uses Kafka transactions (so it inherits the transactional-DR question above). Whether the checkpoint / offset / transaction state survives a cross-region promote -- and whether the shadow link's group-offset sync helps, is irrelevant, or conflicts (related to the distinct-vs-shared group finding, S10) -- has not been examined. The same questions apply to Kafka Streams and any checkpoint-based processor.
+- **Impact if not done:** users running Flink (or Kafka Streams) have no guidance on how their state and offset recovery behaves across a region failover under this approach, and cannot tell which parts of the validated client pattern carry over.
+
 ## Known limitation (capability gap, not a repo task)
 
 ### Broker-side write-admission fence (not yet GA)
