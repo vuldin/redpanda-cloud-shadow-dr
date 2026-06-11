@@ -1,0 +1,88 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: client-latency
+  namespace: monitoring
+  labels:
+    grafana_dashboard: "1"
+  annotations:
+    grafana_folder: cloud-shadow-dr
+data:
+  client-latency.json: |
+    {
+      "title": "Client Throughput + Latency",
+      "schemaVersion": 38,
+      "version": 1,
+      "uid": "client-latency",
+      "tags": ["cloud-shadow-dr", "clients"],
+      "timezone": "browser",
+      "time": { "from": "now-30m", "to": "now" },
+      "refresh": "15s",
+      "annotations": {
+        "list": [
+          { "name": "Annotations & Alerts", "type": "dashboard", "enable": true, "iconColor": "rgba(0, 211, 255, 1)", "builtIn": 1 },
+          { "name": "Failure Sims", "datasource": { "type": "grafana", "uid": "-- Grafana --" }, "type": "tags", "tags": ["sim"], "enable": true, "iconColor": "red", "showIn": 0 }
+        ]
+      },
+      "panels": [
+        {
+          "type": "timeseries",
+          "title": "Produce rate (msg/s) per client",
+          "id": 1,
+          "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
+          "targets": [
+            { "expr": "sum by (pod) (rate(output_sent{pod=~\"rpcn-producer.*\"}[1m]))", "legendFormat": "rpcn ({{ pod }})", "refId": "A" },
+            { "expr": "sum by (topic) (rate(java_client_produced_total[1m]))", "legendFormat": "java -> {{ topic }}", "refId": "B" },
+            { "expr": "sum by (topic) (rate(rust_client_produced_total[1m]))", "legendFormat": "rust -> {{ topic }}", "refId": "C" }
+          ]
+        },
+        {
+          "type": "timeseries",
+          "title": "Consume rate (msg/s) per client",
+          "id": 2,
+          "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 },
+          "targets": [
+            { "expr": "sum by (pod) (rate(input_received{pod=~\"rpcn-consumer.*\"}[1m]))", "legendFormat": "rpcn ({{ pod }})", "refId": "A" },
+            { "expr": "sum by (topic) (rate(java_client_consumed_total[1m]))", "legendFormat": "java <- {{ topic }}", "refId": "B" },
+            { "expr": "sum by (topic) (rate(rust_client_consumed_total[1m]))", "legendFormat": "rust <- {{ topic }}", "refId": "C" }
+          ]
+        },
+        {
+          "type": "timeseries",
+          "title": "End-to-end latency p50/p95/p99 (ms)",
+          "id": 3,
+          "gridPos": { "h": 9, "w": 24, "x": 0, "y": 8 },
+          "targets": [
+            { "expr": "rpcn_client_e2e_latency_ms{quantile=\"0.5\"}", "legendFormat": "rpcn p50", "refId": "A" },
+            { "expr": "rpcn_client_e2e_latency_ms{quantile=\"0.9\"}", "legendFormat": "rpcn p90", "refId": "B" },
+            { "expr": "rpcn_client_e2e_latency_ms{quantile=\"0.99\"}", "legendFormat": "rpcn p99", "refId": "C" },
+            { "expr": "histogram_quantile(0.50, sum by (le) (rate(java_client_e2e_latency_ms_bucket[1m])))", "legendFormat": "java p50", "refId": "D" },
+            { "expr": "histogram_quantile(0.95, sum by (le) (rate(java_client_e2e_latency_ms_bucket[1m])))", "legendFormat": "java p95", "refId": "E" },
+            { "expr": "histogram_quantile(0.99, sum by (le) (rate(java_client_e2e_latency_ms_bucket[1m])))", "legendFormat": "java p99", "refId": "F" },
+            { "expr": "histogram_quantile(0.50, sum by (le) (rate(rust_client_e2e_latency_ms_bucket[1m])))", "legendFormat": "rust p50", "refId": "G" },
+            { "expr": "histogram_quantile(0.95, sum by (le) (rate(rust_client_e2e_latency_ms_bucket[1m])))", "legendFormat": "rust p95", "refId": "H" },
+            { "expr": "histogram_quantile(0.99, sum by (le) (rate(rust_client_e2e_latency_ms_bucket[1m])))", "legendFormat": "rust p99", "refId": "I" }
+          ]
+        },
+        {
+          "type": "timeseries",
+          "title": "Producer error rate (errors/s)",
+          "id": 4,
+          "gridPos": { "h": 8, "w": 12, "x": 0, "y": 17 },
+          "targets": [
+            { "expr": "sum by (topic, reason) (rate(java_client_produce_errors_total[1m]))", "legendFormat": "java {{ reason }}", "refId": "A" },
+            { "expr": "sum by (topic, reason) (rate(rust_client_produce_errors_total[1m]))", "legendFormat": "rust {{ reason }}", "refId": "B" }
+          ]
+        },
+        {
+          "type": "timeseries",
+          "title": "Consumer error rate (errors/s)",
+          "id": 5,
+          "gridPos": { "h": 8, "w": 12, "x": 12, "y": 17 },
+          "targets": [
+            { "expr": "sum by (topic, reason) (rate(java_client_consume_errors_total[1m]))", "legendFormat": "java {{ reason }}", "refId": "A" },
+            { "expr": "sum by (topic, reason) (rate(rust_client_consume_errors_total[1m]))", "legendFormat": "rust {{ reason }}", "refId": "B" }
+          ]
+        }
+      ]
+    }

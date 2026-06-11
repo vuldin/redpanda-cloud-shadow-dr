@@ -1,0 +1,26 @@
+# Primary region tfvars. Copy to terraform.tfvars and adjust.
+
+# Your 12-digit AWS account id (required; also used by the optional PrivateLink
+# endpoint service's allowed principals).
+aws_account_id  = "000000000000"
+
+region          = "us-east-1"
+zones           = ["use1-az1", "use1-az2", "use1-az3"]
+# name_prefix must be <= 24 chars (BYOVPC IAM-role name_prefix is capped at 38
+# and the module appends "-byoc-<role>-").
+name_prefix     = "cloud-shadow-dr-pri"
+throughput_tier = "tier-1-aws-v2-arm"
+
+# Default subnet CIDRs work as long as primary and secondary use different
+# /16s. Primary: 10.10.0.0/16. Secondary: 10.20.0.0/16. Override here if
+# either conflicts with something else in your account.
+vpc_cidr                    = "10.10.0.0/16"
+eks_private_subnet_cidrs    = ["10.10.0.0/24", "10.10.1.0/24", "10.10.2.0/24"]
+broker_private_subnet_cidrs = ["10.10.10.0/24", "10.10.11.0/24", "10.10.12.0/24"]
+public_subnet_cidrs         = ["10.10.20.0/24", "10.10.21.0/24", "10.10.22.0/24"]
+byoc_public_subnet_cidrs    = ["10.10.30.0/24", "10.10.31.0/24", "10.10.32.0/24"]
+
+tags = {
+  "owner"   = "demo"
+  "purpose" = "redpanda-cloud-shadow-dr"
+}

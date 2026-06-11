@@ -1,0 +1,347 @@
+# The DR approach for the WHOLE client matrix, run together through ONE failover.
+# Each client gets its OWN topic dr-<client> (single partition) so per-client
+# metrics are isolated, plus a producer_switch (explicit sticky switch + rewind)
+# and a dualread (read both clusters, dedup by seq). All pods run in the PRIMARY
+# EKS and reach both clusters. Lightweight runtime-install for python/node;
+# prebuilt ECR images for java/rust. ECR registry is templated as __REGISTRY__.
+#
+# Common env comes from the shadow-dr-client-env ConfigMap (PRIMARY_SEED,
+# SHADOW_SEED) + byoc-workload-credentials secret. Source ConfigMaps are created
+# from clients/<lang>/... by deploy-clients.sh.
+---
+# ---------- PYTHON (confluent-kafka / librdkafka) : topic dr-python ----------
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: py-producer-switch, namespace: clients, labels: { app: py-producer-switch, client-group: dr } }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: py-producer-switch } }
+  template:
+    metadata: { labels: { app: py-producer-switch, client-group: dr } }
+    spec:
+      containers:
+        - name: c
+          image: python:3.12-slim
+          command: ["/bin/sh","-c"]
+          args: ["pip install --quiet --no-cache-dir confluent-kafka && exec python /config/ledger_client.py"]
+          envFrom: [{ configMapRef: { name: shadow-dr-client-env } }]
+          env:
+            - { name: CLIENT_NAME, value: python }
+            - { name: ROLE, value: producer_switch }
+            - { name: TOPIC, value: dr-python }
+            - { name: PARTITION, value: "0" }
+            - { name: SWITCH_AFTER_FAILURES, value: "3" }
+            - { name: MESSAGE_TIMEOUT_MS, value: "4000" }
+            - { name: CONNECT_TIMEOUT_MS, value: "3000" }
+            - { name: SECURITY_PROTOCOL, value: SASL_SSL }
+            - { name: SASL_MECHANISM, value: SCRAM-SHA-256 }
+            - { name: TLS_CA_LOCATION, value: /etc/ssl/certs/ca-certificates.crt }
+            - { name: SASL_USERNAME, valueFrom: { secretKeyRef: { name: byoc-workload-credentials, key: username } } }
+            - { name: SASL_PASSWORD, valueFrom: { secretKeyRef: { name: byoc-workload-credentials, key: password } } }
+          volumeMounts: [{ name: src, mountPath: /config, readOnly: true }]
+      volumes: [{ name: src, configMap: { name: python-client-src } }]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: py-dualread, namespace: clients, labels: { app: py-dualread, client-group: dr } }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: py-dualread } }
+  template:
+    metadata: { labels: { app: py-dualread, client-group: dr } }
+    spec:
+      containers:
+        - name: c
+          image: python:3.12-slim
+          command: ["/bin/sh","-c"]
+          args: ["pip install --quiet --no-cache-dir confluent-kafka && exec python /config/ledger_client.py"]
+          envFrom: [{ configMapRef: { name: shadow-dr-client-env } }]
+          env:
+            - { name: CLIENT_NAME, value: python }
+            - { name: ROLE, value: dualread }
+            - { name: TOPIC, value: dr-python }
+            - { name: GROUP, value: py-dualread }
+            - { name: CONNECT_TIMEOUT_MS, value: "3000" }
+            - { name: SECURITY_PROTOCOL, value: SASL_SSL }
+            - { name: SASL_MECHANISM, value: SCRAM-SHA-256 }
+            - { name: TLS_CA_LOCATION, value: /etc/ssl/certs/ca-certificates.crt }
+            - { name: SASL_USERNAME, valueFrom: { secretKeyRef: { name: byoc-workload-credentials, key: username } } }
+            - { name: SASL_PASSWORD, valueFrom: { secretKeyRef: { name: byoc-workload-credentials, key: password } } }
+          volumeMounts: [{ name: src, mountPath: /config, readOnly: true }]
+      volumes: [{ name: src, configMap: { name: python-client-src } }]
+---
+# ---------- NODE-KAFKAJS (pure JS, no native rebootstrap) : topic dr-kafkajs ----------
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: kjs-producer-switch, namespace: clients, labels: { app: kjs-producer-switch, client-group: dr } }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: kjs-producer-switch } }
+  template:
+    metadata: { labels: { app: kjs-producer-switch, client-group: dr } }
+    spec:
+      containers:
+        - name: c
+          image: node:20-slim
+          command: ["/bin/sh","-c"]
+          args: ["cd /tmp && npm install --silent --no-save kafkajs >/dev/null 2>&1 && NODE_PATH=/tmp/node_modules exec node /config/index.js"]
+          envFrom: [{ configMapRef: { name: shadow-dr-client-env } }]
+          env:
+            - { name: CLIENT_NAME, value: node-kafkajs }
+            - { name: ROLE, value: producer_switch }
+            - { name: TOPIC, value: dr-kafkajs }
+            - { name: PARTITION, value: "0" }
+            - { name: SWITCH_AFTER_FAILURES, value: "3" }
+            - { name: NODE_PATH, value: /tmp/node_modules }
+            - { name: SECURITY_PROTOCOL, value: SASL_SSL }
+            - { name: SASL_MECHANISM, value: SCRAM-SHA-256 }
+            - { name: TLS_CA_LOCATION, value: /etc/ssl/certs/ca-certificates.crt }
+            - { name: SASL_USERNAME, valueFrom: { secretKeyRef: { name: byoc-workload-credentials, key: username } } }
+            - { name: SASL_PASSWORD, valueFrom: { secretKeyRef: { name: byoc-workload-credentials, key: password } } }
+          volumeMounts: [{ name: src, mountPath: /config, readOnly: true }]
+      volumes: [{ name: src, configMap: { name: node-kafkajs-src } }]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: kjs-dualread, namespace: clients, labels: { app: kjs-dualread, client-group: dr } }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: kjs-dualread } }
+  template:
+    metadata: { labels: { app: kjs-dualread, client-group: dr } }
+    spec:
+      containers:
+        - name: c
+          image: node:20-slim
+          command: ["/bin/sh","-c"]
+          args: ["cd /tmp && npm install --silent --no-save kafkajs >/dev/null 2>&1 && NODE_PATH=/tmp/node_modules exec node /config/index.js"]
+          envFrom: [{ configMapRef: { name: shadow-dr-client-env } }]
+          env:
+            - { name: CLIENT_NAME, value: node-kafkajs }
+            - { name: ROLE, value: dualread }
+            - { name: TOPIC, value: dr-kafkajs }
+            - { name: GROUP, value: kjs-dualread }
+            - { name: NODE_PATH, value: /tmp/node_modules }
+            - { name: SECURITY_PROTOCOL, value: SASL_SSL }
+            - { name: SASL_MECHANISM, value: SCRAM-SHA-256 }
+            - { name: TLS_CA_LOCATION, value: /etc/ssl/certs/ca-certificates.crt }
+            - { name: SASL_USERNAME, valueFrom: { secretKeyRef: { name: byoc-workload-credentials, key: username } } }
+            - { name: SASL_PASSWORD, valueFrom: { secretKeyRef: { name: byoc-workload-credentials, key: password } } }
+          volumeMounts: [{ name: src, mountPath: /config, readOnly: true }]
+      volumes: [{ name: src, configMap: { name: node-kafkajs-src } }]
+---
+# ---------- NODE-CONFLUENT (librdkafka) : topic dr-confluent ----------
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: nc-producer-switch, namespace: clients, labels: { app: nc-producer-switch, client-group: dr } }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: nc-producer-switch } }
+  template:
+    metadata: { labels: { app: nc-producer-switch, client-group: dr } }
+    spec:
+      containers:
+        - name: c
+          image: node:20-slim
+          command: ["/bin/sh","-c"]
+          args: ["cd /tmp && npm install --silent --no-save @confluentinc/kafka-javascript >/dev/null 2>&1 && NODE_PATH=/tmp/node_modules exec node /config/index.js"]
+          envFrom: [{ configMapRef: { name: shadow-dr-client-env } }]
+          env:
+            - { name: CLIENT_NAME, value: node-confluent }
+            - { name: ROLE, value: producer_switch }
+            - { name: TOPIC, value: dr-confluent }
+            - { name: PARTITION, value: "0" }
+            - { name: SWITCH_AFTER_FAILURES, value: "3" }
+            - { name: MESSAGE_TIMEOUT_MS, value: "4000" }
+            - { name: CONNECT_TIMEOUT_MS, value: "3000" }
+            - { name: NODE_PATH, value: /tmp/node_modules }
+            - { name: SECURITY_PROTOCOL, value: SASL_SSL }
+            - { name: SASL_MECHANISM, value: SCRAM-SHA-256 }
+            - { name: TLS_CA_LOCATION, value: /etc/ssl/certs/ca-certificates.crt }
+            - { name: SASL_USERNAME, valueFrom: { secretKeyRef: { name: byoc-workload-credentials, key: username } } }
+            - { name: SASL_PASSWORD, valueFrom: { secretKeyRef: { name: byoc-workload-credentials, key: password } } }
+          volumeMounts: [{ name: src, mountPath: /config, readOnly: true }]
+      volumes: [{ name: src, configMap: { name: node-confluent-src } }]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: nc-dualread, namespace: clients, labels: { app: nc-dualread, client-group: dr } }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: nc-dualread } }
+  template:
+    metadata: { labels: { app: nc-dualread, client-group: dr } }
+    spec:
+      containers:
+        - name: c
+          image: node:20-slim
+          command: ["/bin/sh","-c"]
+          args: ["cd /tmp && npm install --silent --no-save @confluentinc/kafka-javascript >/dev/null 2>&1 && NODE_PATH=/tmp/node_modules exec node /config/index.js"]
+          envFrom: [{ configMapRef: { name: shadow-dr-client-env } }]
+          env:
+            - { name: CLIENT_NAME, value: node-confluent }
+            - { name: ROLE, value: dualread }
+            - { name: TOPIC, value: dr-confluent }
+            - { name: GROUP, value: nc-dualread }
+            - { name: NODE_PATH, value: /tmp/node_modules }
+            - { name: SECURITY_PROTOCOL, value: SASL_SSL }
+            - { name: SASL_MECHANISM, value: SCRAM-SHA-256 }
+            - { name: TLS_CA_LOCATION, value: /etc/ssl/certs/ca-certificates.crt }
+            - { name: SASL_USERNAME, valueFrom: { secretKeyRef: { name: byoc-workload-credentials, key: username } } }
+            - { name: SASL_PASSWORD, valueFrom: { secretKeyRef: { name: byoc-workload-credentials, key: password } } }
+          volumeMounts: [{ name: src, mountPath: /config, readOnly: true }]
+      volumes: [{ name: src, configMap: { name: node-confluent-src } }]
+---
+# ---------- JAVA (kafka-clients) : topic dr-java : ECR image ----------
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: java-producer-switch, namespace: clients, labels: { app: java-producer-switch, client-group: dr } }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: java-producer-switch } }
+  template:
+    metadata: { labels: { app: java-producer-switch, client-group: dr } }
+    spec:
+      containers:
+        - name: c
+          image: __REGISTRY__/sb-java-client:latest
+          envFrom: [{ configMapRef: { name: shadow-dr-client-env } }]
+          env:
+            - { name: CLIENT_NAME, value: java }
+            - { name: ROLE, value: producer_switch }
+            - { name: TOPIC, value: dr-java }
+            - { name: PARTITION, value: "0" }
+            - { name: SWITCH_AFTER_FAILURES, value: "3" }
+            - { name: MESSAGE_TIMEOUT_MS, value: "4000" }
+            - { name: CONNECT_TIMEOUT_MS, value: "3000" }
+            - { name: SECURITY_PROTOCOL, value: SASL_SSL }
+            - { name: SASL_MECHANISM, value: SCRAM-SHA-256 }
+            - { name: SASL_USERNAME, valueFrom: { secretKeyRef: { name: byoc-workload-credentials, key: username } } }
+            - { name: SASL_PASSWORD, valueFrom: { secretKeyRef: { name: byoc-workload-credentials, key: password } } }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: java-dualread, namespace: clients, labels: { app: java-dualread, client-group: dr } }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: java-dualread } }
+  template:
+    metadata: { labels: { app: java-dualread, client-group: dr } }
+    spec:
+      containers:
+        - name: c
+          image: __REGISTRY__/sb-java-client:latest
+          envFrom: [{ configMapRef: { name: shadow-dr-client-env } }]
+          env:
+            - { name: CLIENT_NAME, value: java }
+            - { name: ROLE, value: dualread }
+            - { name: TOPIC, value: dr-java }
+            - { name: GROUP, value: java-dualread }
+            - { name: SECURITY_PROTOCOL, value: SASL_SSL }
+            - { name: SASL_MECHANISM, value: SCRAM-SHA-256 }
+            - { name: SASL_USERNAME, valueFrom: { secretKeyRef: { name: byoc-workload-credentials, key: username } } }
+            - { name: SASL_PASSWORD, valueFrom: { secretKeyRef: { name: byoc-workload-credentials, key: password } } }
+---
+# ---------- RUST (rdkafka / librdkafka) : topic dr-rust : ECR image ----------
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: rust-producer-switch, namespace: clients, labels: { app: rust-producer-switch, client-group: dr } }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: rust-producer-switch } }
+  template:
+    metadata: { labels: { app: rust-producer-switch, client-group: dr } }
+    spec:
+      containers:
+        - name: c
+          image: __REGISTRY__/sb-rust-client:latest
+          envFrom: [{ configMapRef: { name: shadow-dr-client-env } }]
+          env:
+            - { name: CLIENT_NAME, value: rust }
+            - { name: ROLE, value: producer_switch }
+            - { name: TOPIC, value: dr-rust }
+            - { name: PARTITION, value: "0" }
+            - { name: SWITCH_AFTER_FAILURES, value: "3" }
+            - { name: MESSAGE_TIMEOUT_MS, value: "4000" }
+            - { name: CONNECT_TIMEOUT_MS, value: "3000" }
+            - { name: SECURITY_PROTOCOL, value: SASL_SSL }
+            - { name: SASL_MECHANISM, value: SCRAM-SHA-256 }
+            - { name: TLS_CA_LOCATION, value: /etc/ssl/certs/ca-certificates.crt }
+            - { name: SASL_USERNAME, valueFrom: { secretKeyRef: { name: byoc-workload-credentials, key: username } } }
+            - { name: SASL_PASSWORD, valueFrom: { secretKeyRef: { name: byoc-workload-credentials, key: password } } }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: rust-dualread, namespace: clients, labels: { app: rust-dualread, client-group: dr } }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: rust-dualread } }
+  template:
+    metadata: { labels: { app: rust-dualread, client-group: dr } }
+    spec:
+      containers:
+        - name: c
+          image: __REGISTRY__/sb-rust-client:latest
+          envFrom: [{ configMapRef: { name: shadow-dr-client-env } }]
+          env:
+            - { name: CLIENT_NAME, value: rust }
+            - { name: ROLE, value: dualread }
+            - { name: TOPIC, value: dr-rust }
+            - { name: GROUP, value: rust-dualread }
+            - { name: SECURITY_PROTOCOL, value: SASL_SSL }
+            - { name: SASL_MECHANISM, value: SCRAM-SHA-256 }
+            - { name: TLS_CA_LOCATION, value: /etc/ssl/certs/ca-certificates.crt }
+            - { name: SASL_USERNAME, valueFrom: { secretKeyRef: { name: byoc-workload-credentials, key: username } } }
+            - { name: SASL_PASSWORD, valueFrom: { secretKeyRef: { name: byoc-workload-credentials, key: password } } }
+---
+# ---------- GO (raw franz-go) : topic dr-go : ECR image ----------
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: go-producer-switch, namespace: clients, labels: { app: go-producer-switch, client-group: dr } }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: go-producer-switch } }
+  template:
+    metadata: { labels: { app: go-producer-switch, client-group: dr } }
+    spec:
+      containers:
+        - name: c
+          image: __REGISTRY__/sb-go-client:latest
+          envFrom: [{ configMapRef: { name: shadow-dr-client-env } }]
+          env:
+            - { name: CLIENT_NAME, value: go }
+            - { name: ROLE, value: producer_switch }
+            - { name: TOPIC, value: dr-go }
+            - { name: PARTITION, value: "0" }
+            - { name: SWITCH_AFTER_FAILURES, value: "3" }
+            - { name: MESSAGE_TIMEOUT_MS, value: "4000" }
+            - { name: SECONDARY_MESSAGE_TIMEOUT_MS, value: "120000" }
+            - { name: SECURITY_PROTOCOL, value: SASL_SSL }
+            - { name: SASL_MECHANISM, value: SCRAM-SHA-256 }
+            - { name: TLS_CA_LOCATION, value: /etc/ssl/certs/ca-certificates.crt }
+            - { name: SASL_USERNAME, valueFrom: { secretKeyRef: { name: byoc-workload-credentials, key: username } } }
+            - { name: SASL_PASSWORD, valueFrom: { secretKeyRef: { name: byoc-workload-credentials, key: password } } }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: go-dualread, namespace: clients, labels: { app: go-dualread, client-group: dr } }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: go-dualread } }
+  template:
+    metadata: { labels: { app: go-dualread, client-group: dr } }
+    spec:
+      containers:
+        - name: c
+          image: __REGISTRY__/sb-go-client:latest
+          envFrom: [{ configMapRef: { name: shadow-dr-client-env } }]
+          env:
+            - { name: CLIENT_NAME, value: go }
+            - { name: ROLE, value: dualread }
+            - { name: TOPIC, value: dr-go }
+            - { name: GROUP, value: go-dualread }
+            - { name: SECURITY_PROTOCOL, value: SASL_SSL }
+            - { name: SASL_MECHANISM, value: SCRAM-SHA-256 }
+            - { name: TLS_CA_LOCATION, value: /etc/ssl/certs/ca-certificates.crt }
+            - { name: SASL_USERNAME, valueFrom: { secretKeyRef: { name: byoc-workload-credentials, key: username } } }
+            - { name: SASL_PASSWORD, valueFrom: { secretKeyRef: { name: byoc-workload-credentials, key: password } } }

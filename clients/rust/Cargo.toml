@@ -1,0 +1,15 @@
+[package]
+name = "rust-client"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+rdkafka = { version = "0.36", default-features = false, features = ["tokio", "cmake-build", "ssl"] }
+tokio = { version = "1.36", features = ["full"] }
+serde_json = "1"
+anyhow = "1"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

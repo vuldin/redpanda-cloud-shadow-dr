@@ -1,0 +1,88 @@
+# RPCN (Redpanda Connect) PRODUCER, instrumented for measurement.
+# generate(seq) -> broker fan_out:
+#   (1) fallback[ retry(max_retries:3) -> kafka_franz PRIMARY , kafka_franz SHADOW ]
+#       = explicit N attempts against the primary, then fail over to the shadow.
+#       The shadow tier logs "FELL_TO_SHADOW seq=N" so we can see exactly which
+#       records failed over and when (= producer failover RTO).
+#   (2) stdout = the intended-produced ledger (every generated seq + produce_ts).
+# Loss is reconciled externally: intended (stdout) minus delivered (a dual-read
+# consumer reading both clusters).
+apiVersion: v1
+kind: ConfigMap
+metadata: { name: rpcn-producer-pipeline, namespace: clients }
+data:
+  producer.yaml: |
+    input:
+      generate:
+        interval: 20ms
+        mapping: |
+          root.client = "rpcn"
+          root.seq = counter() - 1
+          root.produce_ts_ns = timestamp_unix_nano()
+    output:
+      broker:
+        pattern: fan_out
+        outputs:
+          - fallback:
+              # PRIMARY tier: fail FAST (short timeout, few retries) + parallel
+              # (max_in_flight) so a dead primary does not stall the pipeline.
+              - retry:
+                  max_retries: 2
+                  backoff: { initial_interval: 100ms, max_interval: 400ms }
+                  output:
+                    kafka_franz:
+                      seed_brokers: [ "${PRIMARY_SEED}" ]
+                      topic: ${TOPIC:dr-test}
+                      key: rpcn
+                      timeout: 1s
+                      max_in_flight: 100
+                      tls: { enabled: true }
+                      sasl:
+                        - mechanism: SCRAM-SHA-256
+                          username: ${SASL_USER}
+                          password: ${SASL_PASSWORD}
+              # SHADOW tier: wrapped in retry so a brief read-only window (before
+              # the promote completes, or while the secondary re-becomes a shadow
+              # during failback) is ridden out instead of erroring (POLICY_VIOLATION).
+              - retry:
+                  max_retries: 20
+                  backoff: { initial_interval: 500ms, max_interval: 3s }
+                  output:
+                    kafka_franz:
+                      seed_brokers: [ "${SHADOW_SEED}" ]
+                      topic: ${TOPIC:dr-test}
+                      key: rpcn
+                      timeout: 5s
+                      max_in_flight: 100
+                      tls: { enabled: true }
+                      sasl:
+                        - mechanism: SCRAM-SHA-256
+                          username: ${SASL_USER}
+                          password: ${SASL_PASSWORD}
+                processors:
+                  - log:
+                      level: ERROR
+                      message: 'FELL_TO_SHADOW seq=${! json("seq") }'
+          - stdout: {}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: rpcn-producer, namespace: clients, labels: { app: rpcn-producer, client-type: rpcn, client-group: dr } }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: rpcn-producer } }
+  template:
+    metadata: { labels: { app: rpcn-producer, client-type: rpcn, client-group: dr } }
+    spec:
+      containers:
+        - name: producer
+          image: docker.redpanda.com/redpandadata/connect:4.89.0
+          args: ["run", "/config/producer.yaml"]
+          envFrom: [{ configMapRef: { name: shadow-dr-client-env } }]
+          env:
+            - { name: SASL_USER, valueFrom: { secretKeyRef: { name: byoc-workload-credentials, key: username } } }
+            - { name: SASL_PASSWORD, valueFrom: { secretKeyRef: { name: byoc-workload-credentials, key: password } } }
+          volumeMounts: [{ name: config, mountPath: /config, readOnly: true }]
+      volumes:
+        - name: config
+          configMap: { name: rpcn-producer-pipeline, items: [{ key: producer.yaml, path: producer.yaml }] }

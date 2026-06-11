@@ -1,0 +1,76 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: redpanda-cluster
+  namespace: monitoring
+  labels:
+    grafana_dashboard: "1"
+  annotations:
+    grafana_folder: cloud-shadow-dr
+data:
+  redpanda-cluster.json: |
+    {
+      "title": "Redpanda Cluster (per namespace)",
+      "schemaVersion": 38,
+      "version": 1,
+      "uid": "redpanda-cluster",
+      "tags": ["cloud-shadow-dr", "redpanda"],
+      "timezone": "browser",
+      "time": { "from": "now-1h", "to": "now" },
+      "refresh": "30s",
+      "annotations": {
+        "list": [
+          { "name": "Annotations & Alerts", "type": "dashboard", "enable": true, "iconColor": "rgba(0, 211, 255, 1)", "builtIn": 1 },
+          { "name": "Failure Sims", "datasource": { "type": "grafana", "uid": "-- Grafana --" }, "type": "tags", "tags": ["sim"], "enable": true, "iconColor": "red", "showIn": 0 }
+        ]
+      },
+      "templating": {
+        "list": [
+          {
+            "name": "cluster",
+            "type": "query",
+            "query": "label_values(redpanda_kafka_request_latency_seconds_count, cluster)",
+            "current": { "text": "operational", "value": "operational" }
+          }
+        ]
+      },
+      "panels": [
+        {
+          "type": "timeseries",
+          "title": "Kafka request rate by api",
+          "id": 1,
+          "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
+          "targets": [
+            { "expr": "sum by (redpanda_request) (rate(redpanda_kafka_request_latency_seconds_count{cluster=\"$cluster\"}[1m]))", "legendFormat": "{{ redpanda_request }}", "refId": "A" }
+          ]
+        },
+        {
+          "type": "timeseries",
+          "title": "Kafka p99 latency by api",
+          "id": 2,
+          "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 },
+          "targets": [
+            { "expr": "histogram_quantile(0.99, sum by (le, redpanda_request) (rate(redpanda_kafka_request_latency_seconds_bucket{cluster=\"$cluster\"}[5m])))", "legendFormat": "{{ redpanda_request }}", "refId": "A" }
+          ]
+        },
+        {
+          "type": "timeseries",
+          "title": "Bytes in/out",
+          "id": 3,
+          "gridPos": { "h": 8, "w": 12, "x": 0, "y": 8 },
+          "targets": [
+            { "expr": "sum(rate(redpanda_kafka_request_bytes_total{cluster=\"$cluster\",redpanda_request=\"produce\"}[1m]))", "legendFormat": "produce", "refId": "A" },
+            { "expr": "sum(rate(redpanda_kafka_request_bytes_total{cluster=\"$cluster\",redpanda_request=\"consume\"}[1m]))", "legendFormat": "consume", "refId": "B" }
+          ]
+        },
+        {
+          "type": "timeseries",
+          "title": "Under-replicated partitions",
+          "id": 4,
+          "gridPos": { "h": 8, "w": 12, "x": 12, "y": 8 },
+          "targets": [
+            { "expr": "sum(redpanda_cluster_partition_under_replicated_replicas{cluster=\"$cluster\"})", "legendFormat": "under-replicated", "refId": "A" }
+          ]
+        }
+      ]
+    }

@@ -1,0 +1,91 @@
+# Helm values for kube-prometheus-stack. Externalized from
+# scripts/install-infra.sh so changes are reviewable and the same values can be
+# applied across regions (local kind + EKS).
+#
+# Highlights:
+#   - serviceMonitorSelectorNilUsesHelmValues: false    -> Prometheus discovers
+#     ServiceMonitors in any namespace (we put ours in the clients namespace).
+#   - Grafana sidecar watches monitoring/ for ConfigMaps labeled
+#     grafana_dashboard=1 -> our k8s/observability/grafana-dashboards/ load
+#     automatically.
+#   - For EKS, override grafana.service.type via a helm `--set` flag rather
+#     than copying this file.
+
+grafana:
+  enabled: true
+  adminPassword: admin
+  service:
+    type: NodePort
+    nodePort: 30300
+  defaultDashboardsEnabled: true
+  sidecar:
+    dashboards:
+      enabled: true
+      label: grafana_dashboard
+      labelValue: "1"
+      searchNamespace: ALL
+      folderAnnotation: grafana_folder
+      provider:
+        foldersFromFilesStructure: true
+
+prometheus:
+  prometheusSpec:
+    retention: 7d
+    serviceMonitorSelectorNilUsesHelmValues: false
+    podMonitorSelectorNilUsesHelmValues: false
+    ruleSelectorNilUsesHelmValues: false
+    probeSelectorNilUsesHelmValues: false
+    scrapeInterval: 15s
+    evaluationInterval: 15s
+    additionalScrapeConfigs:
+      # Catch-all scrape via pod annotations for any workload that wants the
+      # convenience path without standing up a ServiceMonitor.
+      - job_name: kubernetes-pods
+        kubernetes_sd_configs:
+          - role: pod
+        relabel_configs:
+          - source_labels: [__meta_kubernetes_pod_annotation_prometheus_io_scrape]
+            action: keep
+            regex: "true"
+          - source_labels: [__meta_kubernetes_pod_annotation_prometheus_io_path]
+            action: replace
+            target_label: __metrics_path__
+            regex: (.+)
+          - source_labels:
+              - __address__
+              - __meta_kubernetes_pod_annotation_prometheus_io_port
+            action: replace
+            regex: ([^:]+)(?::\d+)?;(\d+)
+            replacement: $1:$2
+            target_label: __address__
+          - action: labelmap
+            regex: __meta_kubernetes_pod_label_(.+)
+          - source_labels: [__meta_kubernetes_namespace]
+            target_label: namespace
+          - source_labels: [__meta_kubernetes_pod_name]
+            target_label: pod
+      # BYOC cluster metrics. Pulls the Redpanda Cloud Prometheus endpoint
+      # for this region's BYOC cluster. The token and URL are rendered in
+      # by install-infra.sh from the byovpc_cluster terraform output +
+      # byoc-admin-credentials Secret. The static `cluster` label keeps
+      # multi-region dashboards able to filter primary vs secondary.
+      - job_name: byoc-cluster-metrics
+        scheme: https
+        metrics_path: /
+        scrape_interval: 30s
+        scrape_timeout: 20s
+        tls_config:
+          insecure_skip_verify: false
+        authorization:
+          type: Bearer
+          credentials: "${BYOC_BEARER_TOKEN}"
+        static_configs:
+          - targets:
+              - "${BYOC_METRICS_HOST}"
+            labels:
+              cluster: "${BYOC_CLUSTER_NAME}"
+
+alertmanager:
+  enabled: true
+  alertmanagerSpec:
+    retention: 120h

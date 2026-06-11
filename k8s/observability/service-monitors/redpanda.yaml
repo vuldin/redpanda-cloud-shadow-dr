@@ -1,0 +1,12 @@
+# No K8s ServiceMonitor for the Redpanda brokers in this project.
+#
+# The brokers live in the Redpanda-managed VPC and are not reachable from
+# the customer's EKS via in-cluster Service DNS. Instead, broker metrics
+# are pulled by Prometheus directly from the Redpanda Cloud metrics
+# endpoint via the `byoc-cluster-metrics` static scrape job defined in
+# k8s/observability/kube-prometheus-stack-values.yaml.
+#
+# Dashboards that reference broker-sourced metrics
+# (redpanda-cluster.yaml, shadow-link.yaml) filter on the `cluster` label
+# (operational | operational-dr) set by that static scrape job's
+# static_configs.labels block.

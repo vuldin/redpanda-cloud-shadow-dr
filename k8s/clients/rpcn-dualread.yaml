@@ -1,0 +1,117 @@
+# Dual-read RPCN client (the recommended DR approach): the CONSUMER reads from BOTH
+# clusters at once and de-duplicates by (partition, offset). This is what satisfies
+# the hard "no restart / no reconfig during a failure" gate that a single
+# multi-seed consumer (one input listing both clusters + a shadow fence) fails on
+# the UNKNOWN_TOPIC_ID stall.
+#
+# Why it works:
+#   - Shadowing is OFFSET-PRESERVING, so the SAME record has the SAME
+#     (partition, offset) on both clusters -> dedup by (partition, offset) is
+#     exact and trivial.
+#   - Each cluster is read by its OWN kafka_franz input (its own topic_id), so
+#     there is NO cached-id mismatch -> NO UNKNOWN_TOPIC_ID stall.
+#   - On failover the primary input simply goes quiet and the secondary input
+#     keeps delivering (the promoted shadow keeps serving fetches). The consumer
+#     never restarts and never reconfigures.
+#   - Therefore the shadow must NOT be fenced from consumers (they need both).
+#     The shadow being READ-ONLY is the only "producer fence" we rely on.
+#
+# Env (from the shadow-dr-client-env ConfigMap + byoc-workload-credentials):
+#   PRIMARY_SEED, SHADOW_SEED, TOPIC, SASL_USER, SASL_PASSWORD,
+#   CONNECT_TIMEOUT (default 2s), METADATA_MAX_AGE (default 5s).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: rpcn-dualread-pipelines
+  namespace: clients
+data:
+  consumer-dualread.yaml: |
+    input:
+      broker:
+        inputs:
+          - kafka_franz:
+              seed_brokers: [ "${PRIMARY_SEED}" ]
+              topics: [ "${TOPIC:dr-test}" ]
+              # INDEPENDENT group per cluster: the shadow link replicates consumer
+              # group offsets (group_filters "*"), so a SHARED group lets the
+              # primary reader's offset clobber the secondary reader's -> after
+              # promote the secondary resumes from the wrong offset and SKIPS
+              # records (measured: 850-record silent loss). Distinct groups fix it.
+              consumer_group: ${RPCN_GROUP:rpcn-dualread}-primary
+              start_from_oldest: true
+              metadata_max_age: ${METADATA_MAX_AGE:5s}
+              tcp: { connect_timeout: ${CONNECT_TIMEOUT:2s} }
+              tls: { enabled: true }
+              sasl:
+                - mechanism: SCRAM-SHA-256
+                  username: ${SASL_USER}
+                  password: ${SASL_PASSWORD}
+            processors:
+              - mapping: 'meta cluster = "primary"'
+          - kafka_franz:
+              seed_brokers: [ "${SHADOW_SEED}" ]
+              topics: [ "${TOPIC:dr-test}" ]
+              consumer_group: ${RPCN_GROUP:rpcn-dualread}-secondary
+              start_from_oldest: true
+              metadata_max_age: ${METADATA_MAX_AGE:5s}
+              tcp: { connect_timeout: ${CONNECT_TIMEOUT:2s} }
+              tls: { enabled: true }
+              sasl:
+                - mechanism: SCRAM-SHA-256
+                  username: ${SASL_USER}
+                  password: ${SASL_PASSWORD}
+            processors:
+              - mapping: 'meta cluster = "secondary"'
+    pipeline:
+      processors:
+        # De-dup across clusters by an APPLICATION key (the record's seq), NOT
+        # (partition, offset): a producer that rewinds + re-produces on failover
+        # lands the same record at a NEW offset on the other cluster, so
+        # offset-dedup would miss it and deliver a duplicate. seq-dedup catches it.
+        - dedupe:
+            cache: dedup_cache
+            key: '${! @kafka_partition }-${! json("seq") }'
+            drop_on_err: false
+        - mapping: |
+            let now_ns = timestamp_unix_nano()
+            let produced = this.produce_ts_ns.or(0)
+            root = {
+              "kind": "consume",
+              "client": "rpcn",
+              "role": "dualread",
+              "served_by": meta("cluster"),
+              "partition": @kafka_partition,
+              "seq": this.seq,
+              "offset": @kafka_offset,
+              "ts_ns": $now_ns,
+              "e2e_ms": if $produced > 0 { ($now_ns - $produced) / 1000000 } else { null }
+            }
+    output:
+      stdout: {}
+    cache_resources:
+      - label: dedup_cache
+        memory:
+          default_ttl: ${DEDUP_TTL:10m}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: rpcn-dualread, namespace: clients, labels: { app: rpcn-dualread, client-type: rpcn, client-group: dr } }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: rpcn-dualread } }
+  template:
+    metadata: { labels: { app: rpcn-dualread, client-type: rpcn, client-group: dr } }
+    spec:
+      containers:
+        - name: consumer
+          image: docker.redpanda.com/redpandadata/connect:4.89.0
+          args: ["run", "/config/consumer-dualread.yaml"]
+          envFrom: [{ configMapRef: { name: shadow-dr-client-env } }]
+          env:
+            - { name: RPCN_GROUP, value: "rpcn-dualread" }
+            - { name: SASL_USER, valueFrom: { secretKeyRef: { name: byoc-workload-credentials, key: username } } }
+            - { name: SASL_PASSWORD, valueFrom: { secretKeyRef: { name: byoc-workload-credentials, key: password } } }
+          volumeMounts: [{ name: config, mountPath: /config, readOnly: true }]
+      volumes:
+        - name: config
+          configMap: { name: rpcn-dualread-pipelines, items: [{ key: consumer-dualread.yaml, path: consumer-dualread.yaml }] }

@@ -1,0 +1,160 @@
+# Redpanda Connect (RPCN / franz-go) failover test client.
+#
+# Native rebootstrap: seed_brokers lists BOTH clusters, set once, and relies on
+# franz-go's own seed mixing. The producer emits a monotonic seq; the consumers
+# emit the shared JSONL ledger to stdout (scored via kubectl logs +
+# score-failover.sh). RPCN uses franz-go, so the longlived consumer is the case
+# expected to STALL on UNKNOWN_TOPIC_ID after a promote (which is why the
+# recommended consumer config is the dual-read variant in rpcn-dualread.yaml).
+#
+# Env (set per Deployment): PRIMARY_SEED, SHADOW_SEED, TOPIC, PARTITION,
+# SASL_USER, SASL_PASSWORD, RPCN_ROLE, RPCN_GROUP. RPCN resolves ${VAR} at load.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: rpcn-client-pipelines
+  namespace: clients
+data:
+  producer.yaml: |
+    input:
+      generate:
+        interval: ${PRODUCE_INTERVAL:20ms}
+        mapping: |
+          let now_ns = timestamp_unix_nano()
+          root.client = "rpcn"
+          root.partition = ${PARTITION:0}
+          root.seq = counter() - 1
+          root.produce_ts_ns = $now_ns
+    pipeline:
+      processors:
+        - mapping: 'meta produce_ts_ns = this.produce_ts_ns.string()'
+    output:
+      kafka_franz:
+        seed_brokers: [ "${PRIMARY_SEED}", "${SHADOW_SEED}" ]
+        topic: ${TOPIC:dr-test}
+        partitioner: manual
+        partition: '${! json("partition") }'
+        key: '${! json("client") }'
+        # Fast failover tuning (app-layer; NOT a franz-go change). Default
+        # tcp.connect_timeout is 0s => dials to a dead/fenced broker fall back to
+        # the OS TCP timeout (~minutes), which strands the producer on the old
+        # cluster. A short connect_timeout + low metadata_max_age make it abandon
+        # dead brokers and rebootstrap from the seed list (to the shadow) fast.
+        metadata_max_age: ${METADATA_MAX_AGE:5s}
+        tcp:
+          connect_timeout: ${CONNECT_TIMEOUT:2s}
+        metadata:
+          include_patterns: [ "produce_ts_ns" ]
+        tls: { enabled: true }
+        sasl:
+          - mechanism: SCRAM-SHA-256
+            username: ${SASL_USER}
+            password: ${SASL_PASSWORD}
+
+  consumer.yaml: |
+    input:
+      kafka_franz:
+        seed_brokers: [ "${PRIMARY_SEED}", "${SHADOW_SEED}" ]
+        topics: [ "${TOPIC:dr-test}" ]
+        consumer_group: ${RPCN_GROUP:rpcn-longlived}
+        start_from_oldest: true
+        # Same fast-failover tuning as the producer (see note there). Also helps
+        # the consumer group re-find its coordinator on the shadow faster instead
+        # of hanging on dials to the fenced cluster.
+        metadata_max_age: ${METADATA_MAX_AGE:5s}
+        tcp:
+          connect_timeout: ${CONNECT_TIMEOUT:2s}
+        tls: { enabled: true }
+        sasl:
+          - mechanism: SCRAM-SHA-256
+            username: ${SASL_USER}
+            password: ${SASL_PASSWORD}
+    pipeline:
+      processors:
+        - mapping: |
+            let now_ns = timestamp_unix_nano()
+            let produced = this.produce_ts_ns.or(0)
+            root = {
+              "kind": "consume",
+              "client": "rpcn",
+              "role": "${RPCN_ROLE:longlived}",
+              "partition": @kafka_partition,
+              "seq": this.seq,
+              "offset": @kafka_offset,
+              "ts_ns": $now_ns,
+              "committed": @kafka_offset + 1,
+              "e2e_ms": if $produced > 0 { ($now_ns - $produced) / 1000000 } else { null }
+            }
+    output:
+      stdout: {}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: rpcn-producer, namespace: clients, labels: { app: rpcn-producer, client-type: rpcn } }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: rpcn-producer } }
+  template:
+    metadata: { labels: { app: rpcn-producer, client-type: rpcn } }
+    spec:
+      containers:
+        - name: producer
+          image: docker.redpanda.com/redpandadata/connect:4.89.0
+          args: ["run", "/config/producer.yaml"]
+          envFrom: [{ configMapRef: { name: shadow-dr-client-env } }]
+          env:
+            - { name: SASL_USER, valueFrom: { secretKeyRef: { name: byoc-workload-credentials, key: username } } }
+            - { name: SASL_PASSWORD, valueFrom: { secretKeyRef: { name: byoc-workload-credentials, key: password } } }
+          volumeMounts: [{ name: config, mountPath: /config, readOnly: true }]
+      volumes:
+        - name: config
+          configMap: { name: rpcn-client-pipelines, items: [{ key: producer.yaml, path: producer.yaml }] }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: rpcn-longlived, namespace: clients, labels: { app: rpcn-longlived, client-type: rpcn } }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: rpcn-longlived } }
+  template:
+    metadata: { labels: { app: rpcn-longlived, client-type: rpcn } }
+    spec:
+      containers:
+        - name: consumer
+          image: docker.redpanda.com/redpandadata/connect:4.89.0
+          args: ["run", "/config/consumer.yaml"]
+          envFrom: [{ configMapRef: { name: shadow-dr-client-env } }]
+          env:
+            - { name: RPCN_ROLE, value: "longlived" }
+            - { name: RPCN_GROUP, value: "rpcn-longlived" }
+            - { name: SASL_USER, valueFrom: { secretKeyRef: { name: byoc-workload-credentials, key: username } } }
+            - { name: SASL_PASSWORD, valueFrom: { secretKeyRef: { name: byoc-workload-credentials, key: password } } }
+          volumeMounts: [{ name: config, mountPath: /config, readOnly: true }]
+      volumes:
+        - name: config
+          configMap: { name: rpcn-client-pipelines, items: [{ key: consumer.yaml, path: consumer.yaml }] }
+---
+# Fresh consumer: deploy/scale-up AFTER the promote (replicas 0 by default).
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: rpcn-fresh, namespace: clients, labels: { app: rpcn-fresh, client-type: rpcn } }
+spec:
+  replicas: 0
+  selector: { matchLabels: { app: rpcn-fresh } }
+  template:
+    metadata: { labels: { app: rpcn-fresh, client-type: rpcn } }
+    spec:
+      containers:
+        - name: consumer
+          image: docker.redpanda.com/redpandadata/connect:4.89.0
+          args: ["run", "/config/consumer.yaml"]
+          envFrom: [{ configMapRef: { name: shadow-dr-client-env } }]
+          env:
+            - { name: RPCN_ROLE, value: "fresh" }
+            - { name: RPCN_GROUP, value: "rpcn-fresh" }
+            - { name: SASL_USER, valueFrom: { secretKeyRef: { name: byoc-workload-credentials, key: username } } }
+            - { name: SASL_PASSWORD, valueFrom: { secretKeyRef: { name: byoc-workload-credentials, key: password } } }
+          volumeMounts: [{ name: config, mountPath: /config, readOnly: true }]
+      volumes:
+        - name: config
+          configMap: { name: rpcn-client-pipelines, items: [{ key: consumer.yaml, path: consumer.yaml }] }

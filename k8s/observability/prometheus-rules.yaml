@@ -1,0 +1,26 @@
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: cloud-shadow-dr-alerts
+  namespace: monitoring
+  labels:
+    release: kps
+spec:
+  groups:
+    - name: cloud-shadow-dr.byoc
+      rules:
+        - alert: BYOCClusterUnreachable
+          # Triggers when the byoc-cluster-metrics scrape job fails for
+          # 5m. Either the Cloud-side metrics endpoint is down or our
+          # bearer token has expired.
+          expr: up{job="byoc-cluster-metrics"} == 0
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: "BYOC cluster metrics scrape failing ({{ $labels.cluster }})"
+            description: |
+              Prometheus has been unable to scrape the byoc-cluster-metrics
+              job for cluster {{ $labels.cluster }} for 5 minutes. Check
+              network reachability and the BYOC bearer token in the
+              byoc-admin-credentials Secret.

@@ -1,0 +1,49 @@
+# ServiceMonitors for the three client types. Each client exposes /metrics
+# on the named Service in demo-clients.
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: rpcn-producer
+  namespace: demo-clients
+  labels: { app: rpcn-producer }
+spec:
+  selector: { matchLabels: { app: rpcn-producer } }
+  namespaceSelector: { matchNames: [demo-clients] }
+  endpoints:
+    - { port: metrics, path: /metrics, interval: 15s }
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: rpcn-consumer
+  namespace: demo-clients
+  labels: { app: rpcn-consumer }
+spec:
+  selector: { matchLabels: { app: rpcn-consumer } }
+  namespaceSelector: { matchNames: [demo-clients] }
+  endpoints:
+    - { port: metrics, path: /metrics, interval: 15s }
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: java-client
+  namespace: demo-clients
+  labels: { app: java-client }
+spec:
+  selector: { matchLabels: { app: java-client } }
+  namespaceSelector: { matchNames: [demo-clients] }
+  endpoints:
+    - { port: metrics, path: /metrics, interval: 15s }
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: rust-client
+  namespace: demo-clients
+  labels: { app: rust-client }
+spec:
+  selector: { matchLabels: { app: rust-client } }
+  namespaceSelector: { matchNames: [demo-clients] }
+  endpoints:
+    - { port: metrics, path: /metrics, interval: 15s }

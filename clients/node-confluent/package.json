@@ -1,0 +1,9 @@
+{
+  "name": "shadow-dr-node-confluent",
+  "version": "0.1.0",
+  "private": true,
+  "main": "index.js",
+  "dependencies": {
+    "@confluentinc/kafka-javascript": "^1.0.0"
+  }
+}

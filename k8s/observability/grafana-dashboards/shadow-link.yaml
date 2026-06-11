@@ -1,0 +1,119 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: shadow-link
+  namespace: monitoring
+  labels:
+    grafana_dashboard: "1"
+  annotations:
+    grafana_folder: cloud-shadow-dr
+data:
+  shadow-link.json: |
+    {
+      "title": "ShadowLink (DR replication)",
+      "schemaVersion": 38,
+      "version": 1,
+      "uid": "shadow-link",
+      "tags": ["cloud-shadow-dr", "shadowlink", "redpanda"],
+      "timezone": "browser",
+      "time": { "from": "now-1h", "to": "now" },
+      "refresh": "15s",
+      "annotations": {
+        "list": [
+          { "name": "Annotations & Alerts", "type": "dashboard", "enable": true, "iconColor": "rgba(0, 211, 255, 1)", "builtIn": 1 },
+          { "name": "Failure Sims", "datasource": { "type": "grafana", "uid": "-- Grafana --" }, "type": "tags", "tags": ["sim"], "enable": true, "iconColor": "red", "showIn": 0 }
+        ]
+      },
+      "panels": [
+        {
+          "type": "text",
+          "title": "ShadowLink direction (source -> shadow)",
+          "id": 1,
+          "gridPos": { "h": 4, "w": 12, "x": 0, "y": 0 },
+          "options": {
+            "mode": "markdown",
+            "content": "**Replication is one-way at any given moment** (one source cluster, one shadow cluster), but the direction is NOT fixed for the life of the deployment. \n\n**Steady state (pre-failover):** source = `operational`, shadow = `operational-dr` (read-only). Producers write to `operational`. \n\n**After failover:** `operational-dr` is promoted to writable via the `FailOver` admin RPC. **Producers and consumers now run against `operational-dr`** via the client sticky-switch. The original SL CR is severed. \n\n**Failback** requires a NEW SL in the REVERSE direction (`operational-dr -> operational`) to backfill any DR-side writes back to operational, then flipping the direction again. The current sim recovery uses a fast-reset shortcut and does NOT exercise this reverse-SL path."
+          }
+        },
+        {
+          "type": "stat",
+          "title": "ShadowLink state (latched flag)",
+          "id": 2,
+          "gridPos": { "h": 4, "w": 6, "x": 12, "y": 0 },
+          "targets": [ { "expr": "redpanda_shadow_link_total_lag", "refId": "A" } ],
+          "options": { "colorMode": "background", "graphMode": "area" },
+          "fieldConfig": { "defaults": { "mappings": [
+            { "type": "value", "options": { "0": { "text": "ACTIVE / replicating", "color": "green" }, "1": { "text": "DISABLED (failed over)", "color": "red" } } }
+          ] } }
+        },
+        {
+          "type": "stat",
+          "title": "Shadow link lag (total)",
+          "id": 3,
+          "gridPos": { "h": 4, "w": 6, "x": 18, "y": 0 },
+          "targets": [ { "expr": "redpanda_shadow_link_total_lag", "refId": "A" } ],
+          "options": { "colorMode": "value", "graphMode": "none" },
+          "fieldConfig": { "defaults": {
+            "thresholds": { "mode": "absolute", "steps": [
+              { "color": "green", "value": null },
+              { "color": "yellow", "value": 1 },
+              { "color": "red", "value": 100 }
+            ] }
+          } }
+        },
+        {
+          "type": "timeseries",
+          "title": "Per-topic producer throughput on operational (source-side, msg/s)",
+          "id": 4,
+          "gridPos": { "h": 8, "w": 12, "x": 0, "y": 4 },
+          "description": "Messages/sec being committed to each topic on the operational cluster. This is the data ShadowLink has to replicate.",
+          "targets": [
+            { "expr": "sum by (redpanda_topic) (rate(redpanda_kafka_max_offset{cluster=\"operational\",redpanda_topic=~\"demo\\\\..*\"}[1m]))", "legendFormat": "ops -> {{ redpanda_topic }}", "refId": "A" }
+          ]
+        },
+        {
+          "type": "timeseries",
+          "title": "Per-topic ShadowLink ingest rate on operational-dr (msg/s)",
+          "id": 5,
+          "gridPos": { "h": 8, "w": 12, "x": 12, "y": 4 },
+          "description": "Messages/sec being added to each topic on the operational-dr cluster via ShadowLink replication. NOTE: this is derived from high-water-mark growth, because SL replication uses internal RPC (not the Kafka API), so the redpanda_kafka_request_* metrics don't reflect it. When this panel matches the source-side panel, SL is keeping up.",
+          "targets": [
+            { "expr": "sum by (redpanda_topic) (rate(redpanda_kafka_max_offset{cluster=\"operational-dr\",redpanda_topic=~\"demo\\\\..*\"}[1m]))", "legendFormat": "dr <- {{ redpanda_topic }}", "refId": "A" }
+          ]
+        },
+        {
+          "type": "timeseries",
+          "title": "End-to-end replication lag (ops high-water mark - dr high-water mark)",
+          "id": 6,
+          "gridPos": { "h": 9, "w": 24, "x": 0, "y": 12 },
+          "description": "Per-partition max-offset across topics matching demo.* on the local cluster. Lag = 0 means the topic is fully caught up.",
+          "targets": [
+            { "expr": "sum by (redpanda_topic, redpanda_partition) (redpanda_kafka_max_offset{cluster=\"$cluster\",redpanda_topic=~\"demo\\\\..*\"})", "legendFormat": "{{ redpanda_topic }}/p{{ redpanda_partition }}", "refId": "A" }
+          ]
+        },
+        {
+          "type": "stat",
+          "title": "Topics caught up? (count of partitions with lag=0)",
+          "id": 7,
+          "gridPos": { "h": 6, "w": 12, "x": 0, "y": 21 },
+          "description": "How many demo.* partitions are fully replicated on DR (lag == 0). ",
+          "targets": [
+            { "expr": "count(sum by (redpanda_topic, redpanda_partition) (redpanda_kafka_max_offset{cluster=\"$cluster\",redpanda_topic=~\"demo\\\\..*\"}))", "legendFormat": "topics tracked", "refId": "A" }
+          ],
+          "fieldConfig": { "defaults": { "thresholds": { "mode": "absolute", "steps": [
+            { "color": "red", "value": null },
+            { "color": "yellow", "value": 18 },
+            { "color": "green", "value": 36 }
+          ] } } }
+        },
+        {
+          "type": "timeseries",
+          "title": "Shadow link lag (total)",
+          "id": 8,
+          "gridPos": { "h": 6, "w": 12, "x": 12, "y": 21 },
+          "targets": [
+            { "expr": "redpanda_shadow_link_total_lag", "legendFormat": "shadow link lag", "refId": "A" }
+          ]
+        }
+      ]
+    }

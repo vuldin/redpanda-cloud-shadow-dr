@@ -1,0 +1,83 @@
+# Dual-read DR client for the librdkafka family (confluent-kafka / Python).
+# Runs the SAME ledger_client.py as the rest of the matrix, in ROLE=dualread:
+# two consumers (one per cluster) + dedup by (partition, offset). Stock python
+# image + pip install at startup (confluent-kafka ships manylinux wheels, no
+# compile) + the script from a ConfigMap, so no custom image/ECR push.
+#
+# The python-client-src ConfigMap is created from clients/python/ledger_client.py:
+#   kubectl create configmap python-client-src -n clients \
+#     --from-file=ledger_client.py=clients/python/ledger_client.py \
+#     --dry-run=client -o yaml | kubectl apply -f -
+#
+# librdkafka fast-failover knobs (deploy-time, NOT a during-failure reconfig):
+#   socket.connection.setup.timeout.ms (CONNECT_TIMEOUT_MS, 3000)
+#   topic.metadata.refresh.interval.ms (METADATA_REFRESH_MS, 5000)
+#   metadata.recovery.strategy=rebootstrap (KIP-899)
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: py-dualread, namespace: clients, labels: { app: py-dualread, client-type: python, client-group: dr } }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: py-dualread } }
+  template:
+    metadata: { labels: { app: py-dualread, client-type: python, client-group: dr } }
+    spec:
+      containers:
+        - name: dualread
+          image: python:3.12-slim
+          command: ["/bin/sh","-c"]
+          args: ["pip install --quiet --no-cache-dir confluent-kafka && exec python /config/ledger_client.py"]
+          envFrom: [{ configMapRef: { name: shadow-dr-client-env } }]
+          env:
+            - { name: CLIENT_NAME, value: "python" }
+            - { name: ROLE, value: "dualread" }
+            - { name: GROUP, value: "py-dualread" }
+            - { name: SECURITY_PROTOCOL, value: "SASL_SSL" }
+            - { name: SASL_MECHANISM, value: "SCRAM-SHA-256" }
+            - { name: TLS_CA_LOCATION, value: "/etc/ssl/certs/ca-certificates.crt" }
+            - { name: CONNECT_TIMEOUT_MS, value: "3000" }
+            - { name: METADATA_REFRESH_MS, value: "5000" }
+            - { name: SASL_USERNAME, valueFrom: { secretKeyRef: { name: byoc-workload-credentials, key: username } } }
+            - { name: SASL_PASSWORD, valueFrom: { secretKeyRef: { name: byoc-workload-credentials, key: password } } }
+          volumeMounts: [{ name: src, mountPath: /config, readOnly: true }]
+      volumes:
+        - name: src
+          configMap: { name: python-client-src, items: [{ key: ledger_client.py, path: ledger_client.py }] }
+---
+# PRODUCER with explicit sticky cluster-switch (the sticky-switch pattern).
+# Produces to the PRIMARY; after SWITCH_AFTER_FAILURES consecutive delivery
+# failures it switches (sticky) to the SECONDARY and rewinds to last_acked+1 (no
+# loss). Bounds producer RTO to ~message.timeout + time-to-promote, vs ~60s for
+# native multi-bootstrap auto-failover.
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: py-producer-switch, namespace: clients, labels: { app: py-producer-switch, client-type: python, client-group: dr } }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: py-producer-switch } }
+  template:
+    metadata: { labels: { app: py-producer-switch, client-type: python, client-group: dr } }
+    spec:
+      containers:
+        - name: producer
+          image: python:3.12-slim
+          command: ["/bin/sh","-c"]
+          args: ["pip install --quiet --no-cache-dir confluent-kafka && exec python /config/ledger_client.py"]
+          envFrom: [{ configMapRef: { name: shadow-dr-client-env } }]
+          env:
+            - { name: CLIENT_NAME, value: "python" }
+            - { name: ROLE, value: "producer_switch" }
+            - { name: PARTITION, value: "6" }
+            - { name: RATE_PER_SEC, value: "50" }
+            - { name: SWITCH_AFTER_FAILURES, value: "3" }
+            - { name: MESSAGE_TIMEOUT_MS, value: "4000" }
+            - { name: CONNECT_TIMEOUT_MS, value: "2000" }
+            - { name: SECURITY_PROTOCOL, value: "SASL_SSL" }
+            - { name: SASL_MECHANISM, value: "SCRAM-SHA-256" }
+            - { name: TLS_CA_LOCATION, value: "/etc/ssl/certs/ca-certificates.crt" }
+            - { name: SASL_USERNAME, valueFrom: { secretKeyRef: { name: byoc-workload-credentials, key: username } } }
+            - { name: SASL_PASSWORD, valueFrom: { secretKeyRef: { name: byoc-workload-credentials, key: password } } }
+          volumeMounts: [{ name: src, mountPath: /config, readOnly: true }]
+      volumes:
+        - name: src
+          configMap: { name: python-client-src, items: [{ key: ledger_client.py, path: ledger_client.py }] }

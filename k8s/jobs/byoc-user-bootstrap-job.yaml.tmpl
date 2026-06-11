@@ -1,0 +1,99 @@
+# K8s Job that provisions SCRAM users + ACLs on a BYOC cluster from
+# INSIDE the customer EKS, where the cluster's private cluster_api_url
+# IS reachable via VPC peering. Rendered by scripts/bootstrap-byoc-users.sh.
+#
+# Inputs (mounted/env'd from the ConfigMap + Secrets the bootstrap script
+# creates):
+#   byoc-user-bootstrap-tf      ConfigMap containing main.tf + backend.tf
+#                               + (variables.tf, outputs.tf) -- the entire
+#                               byoc_users module dropped flat at /work
+#   byoc-user-bootstrap-creds   Secret with REDPANDA_CLIENT_ID/SECRET +
+#                               cluster_api_url + admin/workload passwords
+#
+# Uses terraform's `kubernetes` state backend (state stored as a Secret
+# in this same namespace -- no S3/remote backend needed).
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: byoc-user-bootstrap
+  namespace: clients
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: { name: byoc-user-bootstrap, namespace: clients }
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["get", "list", "create", "update", "patch", "delete"]
+  # terraform's kubernetes backend uses a Lease for state locking.
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["get", "list", "create", "update", "patch", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: { name: byoc-user-bootstrap, namespace: clients }
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: byoc-user-bootstrap }
+subjects:
+  - kind: ServiceAccount
+    name: byoc-user-bootstrap
+    namespace: clients
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: byoc-user-bootstrap-${ROLE}
+  namespace: clients
+spec:
+  backoffLimit: 2
+  ttlSecondsAfterFinished: 3600
+  template:
+    metadata:
+      labels: { app: byoc-user-bootstrap, role: "${ROLE}" }
+    spec:
+      # Never -- so failed pod is preserved for `kubectl logs` inspection.
+      # Job-level backoffLimit handles retries by creating fresh pods.
+      restartPolicy: Never
+      serviceAccountName: byoc-user-bootstrap
+      containers:
+        - name: terraform
+          image: hashicorp/terraform:1.13
+          workingDir: /work
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              set -euo pipefail
+              echo "[bootstrap] copying terraform module from ConfigMap"
+              cp /module/*.tf /work/
+              ls -la /work
+              echo "[bootstrap] terraform init"
+              terraform init -input=false
+              echo "[bootstrap] terraform apply"
+              terraform apply -auto-approve -input=false \
+                -var "cluster_api_url=${CLUSTER_API_URL}" \
+                -var "admin_user_name=${ADMIN_USER_NAME}" \
+                -var "admin_password=${ADMIN_PASSWORD}" \
+                -var "workload_user_name=${WORKLOAD_USER_NAME}" \
+                -var "workload_password=${WORKLOAD_PASSWORD}"
+              echo "[bootstrap] done"
+          env:
+            - { name: TF_INPUT, value: "0" }
+            - { name: REDPANDA_CLIENT_ID,     valueFrom: { secretKeyRef: { name: byoc-user-bootstrap-creds, key: client_id }}}
+            - { name: REDPANDA_CLIENT_SECRET, valueFrom: { secretKeyRef: { name: byoc-user-bootstrap-creds, key: client_secret }}}
+            - { name: CLUSTER_API_URL,        valueFrom: { secretKeyRef: { name: byoc-user-bootstrap-creds, key: cluster_api_url }}}
+            - { name: ADMIN_USER_NAME,        valueFrom: { secretKeyRef: { name: byoc-user-bootstrap-creds, key: admin_user }}}
+            - { name: ADMIN_PASSWORD,         valueFrom: { secretKeyRef: { name: byoc-user-bootstrap-creds, key: admin_password }}}
+            - { name: WORKLOAD_USER_NAME,     valueFrom: { secretKeyRef: { name: byoc-user-bootstrap-creds, key: workload_user }}}
+            - { name: WORKLOAD_PASSWORD,      valueFrom: { secretKeyRef: { name: byoc-user-bootstrap-creds, key: workload_password }}}
+          volumeMounts:
+            - name: module
+              mountPath: /module
+              readOnly: true
+            - name: work
+              mountPath: /work
+      volumes:
+        - name: module
+          configMap:
+            name: byoc-user-bootstrap-tf
+        - name: work
+          emptyDir: {}

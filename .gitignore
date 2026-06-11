@@ -1,0 +1,36 @@
+# Local environment / secrets (never commit)
+.env
+*.tfvars
+!*.tfvars.example
+
+# Terraform
+.terraform/
+.terraform.lock.hcl
+*.tfstate
+*.tfstate.*
+
+# Runtime state + logs
+*.log
+.fence-state.json
+.test-windows.json
+.xregion-peering-id
+.kube-*.config
+
+# Test-run artifacts (per-record ledgers + reconciliation output)
+ledgers/
+.ledgers/
+reconcile-out/
+
+# mTLS material generated locally (never commit keys/certs)
+credentials/out/
+*.pem
+*.crt
+*.key
+*.jks
+*.p12
+
+# Builds
+clients/java/target/
+clients/rust/target/
+clients/node-*/node_modules/
+**/__pycache__/
