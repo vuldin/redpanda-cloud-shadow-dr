@@ -11,7 +11,7 @@
     <maven.compiler.target>17</maven.compiler.target>
     <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
     <!-- 3.9: KIP-899 (rebootstrap strategy) + KIP-1102 (rebootstrap.trigger.ms). -->
-    <kafka.version>3.9.0</kafka.version>
+    <kafka.version>3.9.2</kafka.version>
   </properties>
 
   <dependencies>
