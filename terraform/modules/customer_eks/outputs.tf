@@ -32,7 +32,12 @@ output "azs" {
 
 output "eks_nacl_id" {
   value       = aws_network_acl.eks_private.id
-  description = "ID of the EKS-private NACL. sim-broker-partition.sh adds/removes a deny rule on this NACL to simulate broker unreachability."
+  description = "ID of the EKS-private NACL. sim-broker-partition.sh adds/removes a deny rule on this NACL to simulate broker unreachability. ALSO one of the two NACLs the DR network fence flips: the Kafka NLB has ENIs in the EKS subnets too, so scripts/fence.sh applies the failover allowlist here in addition to broker_nacl_id."
+}
+
+output "broker_nacl_id" {
+  value       = aws_network_acl.broker_private.id
+  description = "ID of the broker-subnet NACL. One of the TWO NACLs the WORKING DR network fence flips (with eks_nacl_id): the fence is at the Kafka NLB front end, whose ENIs span the broker AND EKS subnets, so scripts/fence.sh sets the failover allowlist on the Kafka listener ports on both. Steady state is allow-all. Customer-owned in BYOVPC; Redpanda does not reconcile it."
 }
 
 output "nat_eip" {

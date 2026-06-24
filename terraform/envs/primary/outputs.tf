@@ -34,6 +34,10 @@ output "eks_nacl_id" {
   value = module.customer_eks.eks_nacl_id
 }
 
+output "broker_nacl_id" {
+  value = module.customer_eks.broker_nacl_id
+}
+
 output "nat_eip" {
   value = module.customer_eks.nat_eip
 }

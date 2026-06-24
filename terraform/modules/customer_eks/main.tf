@@ -11,9 +11,24 @@
  *                             so Redpanda Cloud provisions broker nodes there
  *   - Public subnets:        for NAT egress and an optional public NLB
  *
- * The EKS private subnets get their own NACL so sim-broker-partition.sh
- * can toggle egress rules without touching anything inside the
- * Redpanda-managed broker subnets.
+ * The EKS private subnets get their own NACL (toggled by
+ * sim-broker-partition.sh in the proxy project). The BROKER private subnets
+ * ALSO get their own dedicated NACL (allow-all in steady state). Both NACLs
+ * (eks_nacl_id + broker_nacl_id, exported in outputs.tf) are the levers the
+ * WORKING DR network fence uses: the fence is applied at the cluster's Kafka NLB
+ * front end, and the Kafka NLB has ENIs in BOTH the broker subnets and the EKS
+ * subnets, so scripts/fence.sh flips BOTH NACLs to the failover allowlist on
+ * the Kafka LISTENER ports. Redpanda Cloud does not reconcile subnet NACLs
+ * (only security groups), so the change survives.
+ *
+ * NOTE: an earlier design applied the fence only to the broker-subnet NACL on
+ * the Kafka NodePorts; live testing DISPROVED it. The per-broker Kafka NLB
+ * target groups use preserve_client_ip=false, so the NLB SNATs the client's
+ * source IP to a VPC-internal address before the packet reaches the broker;
+ * the broker-subnet NACL then sees only a (necessarily allowed) VPC-internal
+ * source and lets external clients through. At the NLB front end the client's
+ * real source IP is still visible (SNAT only happens on the NLB -> target leg),
+ * so a 0.0.0.0/0 deny on the listener ports there actually blocks them.
  */
 
 terraform {
@@ -137,7 +152,12 @@ resource "aws_route_table_association" "public" {
   route_table_id = aws_route_table.public.id
 }
 
-# -- EKS NACL on EKS private subnets (toggleable for sim-broker-partition) ----
+# -- EKS NACL on EKS private subnets (sim-broker-partition + DR network fence) --
+#
+# Toggleable by sim-broker-partition.sh. ALSO one of the two NACLs the DR
+# network fence flips: the Kafka NLB has ENIs in the EKS subnets too, so the
+# NLB-front-end fence must deny 0.0.0.0/0 on the Kafka listener ports here as
+# well as on the broker-subnet NACL below. Allow-all in steady state.
 
 resource "aws_network_acl" "eks_private" {
   vpc_id     = aws_vpc.this.id
@@ -159,6 +179,54 @@ resource "aws_network_acl_rule" "ingress_all" {
 
 resource "aws_network_acl_rule" "egress_all" {
   network_acl_id = aws_network_acl.eks_private.id
+  rule_number    = 100
+  egress         = true
+  protocol       = "-1"
+  rule_action    = "allow"
+  cidr_block     = "0.0.0.0/0"
+}
+
+# -- Broker NACL on broker private subnets (one of the two DR network fence levers) --
+#
+# A dedicated NACL on the broker subnets, allow-all in steady state. Redpanda
+# Cloud provisions broker NODES into these subnets but does NOT create or
+# reconcile a subnet NACL (confirmed in cloudv2: no aws_network_acl resource, no
+# NACL-mutating IAM, no reconcile loop -- only security groups are
+# Redpanda-managed). So this NACL is the customer's to own.
+#
+# The WORKING DR network fence is applied at the cluster's Kafka NLB front end.
+# Because the Kafka NLB has ENIs in BOTH the broker subnets and the EKS subnets,
+# scripts/fence.sh flips THIS NACL together with the EKS NACL above, on the Kafka
+# LISTENER ports: allow the Redpanda BYOVPC CIDR + cross-region peer broker-subnet
+# CIDRs (keeps the shadow-link drain alive), deny 0.0.0.0/0 (blocks external
+# client VPCs), keep allow-all as the last rule (agent return path + admin/proxy).
+# Redpanda does not revert it.
+#
+# Do NOT fence the broker subnet alone on the Kafka NodePorts: the per-broker NLB
+# target groups use preserve_client_ip=false, so this subnet only ever sees a
+# VPC-internal source after the NLB's SNAT, and an external client produces
+# straight through such a deny (disproven live).
+
+resource "aws_network_acl" "broker_private" {
+  vpc_id     = aws_vpc.this.id
+  subnet_ids = aws_subnet.broker_private[*].id
+  tags = merge(local.common_tags, {
+    Name = "${var.name_prefix}-broker-nacl"
+    role = "broker-subnet-dr-network-fence"
+  })
+}
+
+resource "aws_network_acl_rule" "broker_ingress_all" {
+  network_acl_id = aws_network_acl.broker_private.id
+  rule_number    = 100
+  egress         = false
+  protocol       = "-1"
+  rule_action    = "allow"
+  cidr_block     = "0.0.0.0/0"
+}
+
+resource "aws_network_acl_rule" "broker_egress_all" {
+  network_acl_id = aws_network_acl.broker_private.id
   rule_number    = 100
   egress         = true
   protocol       = "-1"

@@ -70,9 +70,9 @@ Note: at sustained load the cross-region SL keeps lag near 0, so the realistic R
 ```bash
 bash scripts/scenario-s3-partial-fence.sh    # knobs: PART, BASELINE_SECONDS, FENCE_WINDOW
 ```
-Boots a producer (bootstraps via the seed, caches per-broker `:30092` metadata), then applies `fence.sh primary --mode partial-seed` (blocks ONLY seed `:9092-9094`, leaves the data listener `:30092` open).
+Boots a producer (bootstraps via the seed, caches the per-broker listener metadata), then applies `fence.sh primary --mode partial-seed` (blocks ONLY the bootstrap `:9092` on the NLB-front-end NACLs, leaves the per-broker listener ports open).
 
-Result: the producer keeps acking `cluster=primary` with ZERO switch events while the primary HWM advances => PINNED, no failover => split-brain if the secondary were promoted. Proves the fence must block `:30092` too (which a customer NACL can do for its own clients, but not for uncontrolled teams; a broker-side write-admission fence is required for that).
+Result: the producer keeps acking `cluster=primary` with ZERO switch events while the primary HWM advances => PINNED, no failover => split-brain if the secondary were promoted. Proves the NLB-front-end fence must cover EVERY Kafka listener port -- the cluster-assigned per-broker/seed ports (on the test cluster: 30292 seed, 32192-32194 per-broker), not just the bootstrap `:9092`. Discover them with `aws elbv2 describe-listeners`. (A NACL deny on those ports works because the client's real source IP is still visible at the NLB ingress; the NLB only SNATs on its NLB -> target leg. The remaining gap is uncontrolled teams whose hosts sit inside the NLB subnets, and full split-brain prevention, both of which need a broker-side write-admission fence.)
 
 ### S4 - primary returns after failover
 ```bash
@@ -81,7 +81,7 @@ bash scripts/reset-to-steady-state.sh        # env is left promoted
 ```
 Does a complete failover (producer switches to the secondary), then UNFENCES the old primary and probes it with `try-produce.sh`.
 
-Result: (1) the old primary still ACCEPTS writes after failover (no broker fence) = split-brain hole; (2) our sticky producer correctly does NOT return to it; (3) the two clusters diverge. Proves the fence must PERSIST at the broker level until failback (a broker-side write-admission fence).
+Result: (1) the old primary still ACCEPTS writes after failover (no broker fence) = split-brain hole; (2) our sticky producer correctly does NOT return to it; (3) the two clusters diverge. Proves the NLB-front-end fence is transient (it stops external client VPCs only while applied) and that a persistent broker-side write-admission fence is needed to keep the old primary refusing writes until failback.
 
 ### S5 - long-lived vs fresh consumer / dual-read continuity
 Covered by the dual-read consumer used in S1/S4. A long-lived librdkafka/franz-go consumer that rides a promote stalls on `UNKNOWN_TOPIC_ID` (new topic id); the dual-read consumer (reads BOTH clusters, dedups by the app key `seq` -- see `client-contract.md` for why `seq` and not offset) sidesteps it with RTO ~0. Scored by `score-failover.sh` (restarts, served_by flip, gaps).

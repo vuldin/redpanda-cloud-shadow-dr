@@ -19,10 +19,11 @@ it, and use a network fence to make exactly one cluster client-reachable at a ti
   `UNKNOWN_TOPIC_ID` because the shadow assigns a new topic ID; it recovers only
   on restart, which fails the no-restart gate (confirmed for franz-go and the
   librdkafka family).
-- A customer-side network fence is both incomplete by default (it must cover
-  every advertised broker listener, not just the seed port) and fundamentally
-  unable to do producer-only blocking (it is L3/L4), so it conflicts with a
-  consumer that must keep reading both clusters.
+- A network fence is both incomplete by default (applied at the Kafka NLB front
+  end -- the NACLs of every subnet the NLB has ENIs in, which in BYOVPC spans the
+  broker AND EKS subnets -- it must cover every Kafka listener port, not just the
+  bootstrap 9092) and fundamentally unable to do producer-only blocking (it is
+  L3/L4), so it conflicts with a consumer that must keep reading both clusters.
 - A producer relying on the client library's own multi-bootstrap failover is slow
   (about 60s) to move to a second cluster.
 
@@ -70,9 +71,11 @@ action):
   same shape across engines.
 - A complete broker-side write-admission fence (the split-brain guarantee, and
   RPO=0 on a partial failure) is not achievable by the customer in a managed
-  BYOVPC and is a Redpanda Cloud capability that is not yet GA. The harness
-  measures exactly what the customer-side fence achieves and what still requires
-  it.
+  BYOVPC and is a Redpanda Cloud capability that is not yet generally available. The
+  harness measures exactly what the NLB-front-end fence achieves (it does block
+  external client VPCs, verified live, by denying 0.0.0.0/0 on the Kafka listener
+  ports at the NLB ingress where the client's real source IP is still visible)
+  and what still requires the broker-side fence.
 - Failback: the CONSUMER fails back automatically (dual-read, no restart, 0
   loss), and the cluster-side reverse-link / drain / promote is automated by
   `failback.sh`. The PRODUCER must be QUIESCED before the failback drain to be

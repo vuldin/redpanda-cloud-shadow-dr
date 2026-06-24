@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
 # unfence.sh <primary|shadow>
 #
-# Removes the deny rules added by fence.sh for the given target, using the
-# rule numbers recorded in .fence-state.json, and clears that target's entry.
+# Removes the fence rules added by fence.sh for the given target, on EVERY NACL
+# fence.sh touched (the NLB-front-end fence spans TWO NACLs: the broker subnet
+# and the EKS subnets), using the per-NACL rule numbers recorded in
+# .fence-state.json, then clears that target's entry. Idempotent: deletes are
+# best-effort (a missing rule is fine), so re-running is safe.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=common.sh
@@ -19,14 +22,33 @@ STATE_FILE="$PROJECT_DIR/.fence-state.json"
 entry="$(jq -c --arg t "$TARGET" '.[$t] // empty' "$STATE_FILE")"
 [[ -n "$entry" ]] || { warn "no fence state for target=$TARGET; nothing to do"; exit 0; }
 
-NACL_ID="$(echo "$entry" | jq -r '.nacl')"
 REGION="$(echo "$entry" | jq -r '.region')"
-readarray -t RULE_NUMS < <(echo "$entry" | jq -r '.rule_nums[]')
+# fence.sh records egress:false for the NLB-front-end (ingress) allowlist fence;
+# older client-EKS fences added egress rules. Default to egress for back-compat.
+EGRESS="$(echo "$entry" | jq -r 'if has("egress") then .egress else true end')"
+DIRFLAG="--egress"; [[ "$EGRESS" == "false" ]] && DIRFLAG="--ingress"
 
-log "unfence target=$TARGET nacl=$NACL_ID rules=${RULE_NUMS[*]}"
-for rn in "${RULE_NUMS[@]}"; do
-  aws ec2 delete-network-acl-entry --region "$REGION" \
-    --network-acl-id "$NACL_ID" --rule-number "$rn" --egress 2>&1 | tail -1 || true
+# Normalize to a list of {nacl, rule_nums[]}:
+#   - current schema: .nacls = [ {nacl, rule_nums}, ... ]   (TWO NACLs)
+#   - legacy schema:  .nacl + .rule_nums                    (ONE NACL)
+if [[ -n "$(echo "$entry" | jq -c '.nacls // empty')" ]]; then
+  NACLS_JSON="$(echo "$entry" | jq -c '.nacls')"
+else
+  NACLS_JSON="$(echo "$entry" | jq -c '[{nacl:.nacl, rule_nums:.rule_nums}]')"
+fi
+
+n_nacls="$(echo "$NACLS_JSON" | jq 'length')"
+log "unfence target=$TARGET region=$REGION nacls=$n_nacls (${DIRFLAG#--})"
+
+for i in $(seq 0 $((n_nacls - 1))); do
+  nacl="$(echo "$NACLS_JSON" | jq -r ".[$i].nacl")"
+  readarray -t RULE_NUMS < <(echo "$NACLS_JSON" | jq -r ".[$i].rule_nums[]")
+  [[ -n "$nacl" && "$nacl" != "null" ]] || continue
+  log "  nacl=$nacl rules=${RULE_NUMS[*]:-}"
+  for rn in "${RULE_NUMS[@]}"; do
+    aws ec2 delete-network-acl-entry --region "$REGION" \
+      --network-acl-id "$nacl" --rule-number "$rn" "$DIRFLAG" 2>&1 | tail -1 || true
+  done
 done
 
 tmp=$(mktemp)
